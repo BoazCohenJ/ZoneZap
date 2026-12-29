@@ -362,6 +362,23 @@ int zz_wslconf_remove(const char *in, char *out, size_t out_size)
     return edit(in, NULL, out, out_size);
 }
 
+int zz_wslconf_has(const char *in)
+{
+    int in_boot = 0;
+    const char *p = in;
+    while (*p) {
+        const char *e = p + strcspn(p, "\n");
+        const char *v, *ve;
+        int boot;
+        if (is_section(p, e, &boot))
+            in_boot = boot;
+        else if (in_boot && is_command(p, e, &v, &ve) && contains_ci(v, (size_t)(ve - v), "zonezap"))
+            return 1;
+        p = *e ? e + 1 : e;
+    }
+    return 0;
+}
+
 /* ---------- filesystems ---------- */
 
 int zz_fs_type_watchable(const char *t)

@@ -70,6 +70,8 @@ int zz_xattr_name(const char *stream, char *out, size_t out_size);
 int zz_wslconf_add(const char *in, const char *start_cmd, char *out, size_t out_size);
 /* Removes ZoneZap from the [boot] command again (and the line, if nothing is left). */
 int zz_wslconf_remove(const char *in, char *out, size_t out_size);
+/* Is ZoneZap in the [boot] command (and not just mentioned in a comment)? */
+int zz_wslconf_has(const char *in);
 
 /* Filesystems ZoneZap watches by default: real local disks, not 9p/drvfs/virtiofs. */
 int zz_fs_type_watchable(const char *fstype);

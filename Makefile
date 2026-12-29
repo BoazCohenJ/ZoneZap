@@ -1,4 +1,4 @@
-VERSION ?= 1.0.0
+VERSION ?= 1.0.1
 CC ?= cc
 CFLAGS ?= -O2 -Wall -Wextra -Wno-unused-parameter
 STATIC ?= -static

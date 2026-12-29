@@ -207,6 +207,12 @@ static void test_wslconf(void)
     zz_wslconf_remove("[network]\nhostname=x\n", out, sizeof out);
     CHECK_STR(out, "[network]\nhostname=x\n");
 
+    CHECK(zz_wslconf_has("[boot]\ncommand = " CMD "\n"));
+    CHECK(zz_wslconf_has("[boot]\r\nsystemd=true\r\ncommand=\"service x start; " CMD "\"\r\n"));
+    CHECK(!zz_wslconf_has("# zonezap was here\n[boot]\n# command = zonezap\ncommand = service x start\n"));
+    CHECK(!zz_wslconf_has("[user]\ndefault = zonezap\n"));
+    CHECK(!zz_wslconf_has(""));
+
     char tiny[8];
     CHECK(zz_wslconf_add("[boot]\n", CMD, tiny, sizeof tiny) == -1);
 }

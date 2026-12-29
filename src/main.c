@@ -11,7 +11,6 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
-#include <ftw.h>
 #include <limits.h>
 #include <poll.h>
 #include <signal.h>
@@ -22,6 +21,8 @@
 #include <string.h>
 #include <sys/fanotify.h>
 #include <sys/file.h>
+#include <sys/mman.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/statfs.h>
 #include <sys/time.h>
@@ -63,6 +64,7 @@
 #define WSLCONF_PATH "/etc/wsl.conf"
 #define PENDING_MAX 512
 #define PENDING_TIMEOUT_MS 3000
+#define RESCAN_DELAY_MS 2000
 #define MAX_FS 32
 
 /* ---------- options and logging ---------- */
@@ -120,9 +122,15 @@ static int read_file(const char *path, char *buf, size_t size)
     return (int)got;
 }
 
+/* Writes a config file the user may have linked or given its own mode: follows a link
+ * instead of replacing it, and keeps the mode and owner. */
 static int write_file_atomic(const char *path, const char *data, size_t len, mode_t mode)
 {
-    char tmp[PATH_MAX];
+    char tmp[PATH_MAX + 16], real[PATH_MAX];
+    if (realpath(path, real))
+        path = real;
+    struct stat old;
+    int had = stat(path, &old) == 0;
     snprintf(tmp, sizeof tmp, "%s.zonezap-tmp", path);
     int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, mode);
     if (fd < 0)
@@ -136,6 +144,10 @@ static int write_file_atomic(const char *path, const char *data, size_t len, mod
             return -1;
         }
         off += (size_t)n;
+    }
+    if (had) {
+        if (fchown(fd, old.st_uid, old.st_gid) != 0) { /* not root: stays ours */ }
+        fchmod(fd, old.st_mode & 07777);
     }
     fsync(fd);
     close(fd);
@@ -172,20 +184,23 @@ static int run_prog(char *const argv[], int silent)
 
 /* ---------- status file ---------- */
 
-static struct {
+struct stats {
     long long removed;
     char last[PATH_MAX + 64];
     char watching[1024];
     time_t started;
-} stats;
+};
+static struct stats own_stats;
+static struct stats *stats = &own_stats; /* the watcher shares it with its rescan child */
+static int status_dirty = 0;
 
 static void write_status(void)
 {
     char buf[4096];
     int n = snprintf(buf, sizeof buf,
                      "pid=%d\nversion=%s\nstarted=%lld\nremoved=%lld\nlast=%s\nwatching=%s\n",
-                     (int)getpid(), ZZ_VERSION, (long long)stats.started, stats.removed,
-                     stats.last, stats.watching);
+                     (int)getpid(), ZZ_VERSION, (long long)stats->started, stats->removed,
+                     stats->last, stats->watching);
     if (n > 0)
         write_file_atomic(STATUS_PATH, buf, (size_t)n, 0644);
 }
@@ -219,16 +234,12 @@ static int running_pid(void)
     if (read_file(STATUS_PATH, st, sizeof st) <= 0 || status_value(st, "pid", v, sizeof v) != 0)
         return 0;
     int pid = atoi(v);
-    if (pid <= 0 || kill(pid, 0) != 0)
+    if (pid <= 0 || (kill(pid, 0) != 0 && errno != EPERM)) /* EPERM: it runs, as root */
         return 0;
-    char exe[PATH_MAX], link[64];
-    snprintf(link, sizeof link, "/proc/%d/exe", pid);
-    ssize_t n = readlink(link, exe, sizeof exe - 1);
-    if (n > 0) {
-        exe[n] = 0;
-        if (!strstr(exe, "zonezap"))
-            return 0; /* stale file, pid reused */
-    }
+    char path[64], comm[64];
+    snprintf(path, sizeof path, "/proc/%d/comm", pid);
+    if (read_file(path, comm, sizeof comm) > 0 && !strstr(comm, "zonezap"))
+        return 0; /* stale file, pid reused */
     return pid;
 }
 
@@ -331,8 +342,9 @@ static int zap_entry(int dirfd, const char *name)
             LOG("could not remove %s/%s: %s", dpath, name, strerror(errno));
         return 0;
     }
-    stats.removed++;
-    snprintf(stats.last, sizeof stats.last, "%s/%s", dpath, name);
+    __atomic_add_fetch(&stats->removed, 1, __ATOMIC_RELAXED);
+    status_dirty = 1;
+    snprintf(stats->last, sizeof stats->last, "%s/%s", dpath, name);
     LOG("removed %s/%s%s", dpath, name, saved ? " (zone info kept as xattr)" : "");
     return 1;
 }
@@ -343,7 +355,6 @@ typedef struct {
     char path[PATH_MAX];
     dev_t dev;
     fsid_t fsid;
-    int mount_fd;
 } watched_fs;
 
 static watched_fs fss[MAX_FS];
@@ -381,15 +392,23 @@ static int add_fs(const char *path, int quiet_fail)
     struct statfs sf;
     if (statfs(path, &sf) != 0)
         return -1;
-    int mfd = open(path, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-    if (mfd < 0)
-        return -1;
     watched_fs *w = &fss[nfs++];
     snprintf(w->path, sizeof w->path, "%s", path);
     w->dev = st.st_dev;
     memcpy(&w->fsid, &sf.f_fsid, sizeof w->fsid);
-    w->mount_fd = mfd;
     return 0;
+}
+
+/* Opened only while needed: a folder kept open would block unmounting the disk. */
+static int open_fs(const watched_fs *w)
+{
+    int fd = open(w->path, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    struct stat st;
+    if (fd >= 0 && (fstat(fd, &st) != 0 || st.st_dev != w->dev)) {
+        close(fd);
+        return -1; /* unmounted, or something else is mounted there now */
+    }
+    return fd;
 }
 
 /* Finds local disk filesystems from /proc/self/mountinfo, preferring a mount of the
@@ -479,10 +498,41 @@ static int take_lock(void)
     return flock(lock_fd, LOCK_EX | LOCK_NB);
 }
 
+static long long rescan_at = 0; /* 0 = no rescan due */
+static pid_t rescan_pid = 0;
+
+static void walk_path(const char *path);
+
+/* Runs in a child process, so events are still handled meanwhile. */
+static void start_rescan(void)
+{
+    rescan_at = 0;
+    rescan_pid = fork();
+    if (rescan_pid != 0) {
+        if (rescan_pid < 0) {
+            rescan_pid = 0;
+            rescan_at = now_ms() + 60000;
+        }
+        return;
+    }
+    if (nice(10) == -1) { /* fine */ }
+    for (int i = 0; i < nfs && !stop_flag; i++) {
+        int fd = open_fs(&fss[i]);
+        if (fd < 0)
+            continue;
+        close(fd);
+        walk_path(fss[i].path);
+    }
+    _exit(0);
+}
+
 static void handle_event(struct fanotify_event_metadata *m)
 {
     if (m->mask & FAN_Q_OVERFLOW) {
-        LOG("event queue overflowed; run 'zonezap clean' to catch anything missed");
+        /* a very busy disk: some events are lost, so look through the disk afterwards */
+        if (!rescan_at)
+            LOG("too many file events at once; scanning the disk for anything missed");
+        rescan_at = now_ms() + RESCAN_DELAY_MS;
         return;
     }
     if (m->mask & FAN_ONDIR)
@@ -502,7 +552,11 @@ static void handle_event(struct fanotify_event_metadata *m)
             watched_fs *w = fs_by_fsid(&fid->fsid);
             if (!w)
                 return;
-            int dirfd = open_by_handle_at(w->mount_fd, fh, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+            int mfd = open_fs(w);
+            if (mfd < 0)
+                return;
+            int dirfd = open_by_handle_at(mfd, fh, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+            close(mfd);
             if (dirfd < 0) {
                 VLOG("cannot open directory of %s: %s", name, strerror(errno));
                 return;
@@ -527,8 +581,7 @@ static void handle_event(struct fanotify_event_metadata *m)
                         pending_drop(i);
                         break;
                     }
-                if (zap_entry(dirfd, name))
-                    write_status();
+                zap_entry(dirfd, name);
             }
             close(dirfd);
             return;
@@ -553,7 +606,7 @@ static int watch_loop(void)
     }
     discover_fs();
     uint64_t mask = FAN_CREATE | FAN_MOVED_TO | FAN_CLOSE_WRITE;
-    stats.watching[0] = 0;
+    stats->watching[0] = 0;
     int marked = 0;
     for (int i = 0; i < nfs; i++) {
         if (fanotify_mark(fan, FAN_MARK_ADD | FAN_MARK_FILESYSTEM, mask, AT_FDCWD, fss[i].path) != 0) {
@@ -561,16 +614,21 @@ static int watch_loop(void)
             continue;
         }
         marked++;
-        size_t l = strlen(stats.watching);
-        snprintf(stats.watching + l, sizeof stats.watching - l, "%s%s", l ? " " : "", fss[i].path);
+        size_t l = strlen(stats->watching);
+        snprintf(stats->watching + l, sizeof stats->watching - l, "%s%s", l ? " " : "", fss[i].path);
     }
     if (!marked) {
         fprintf(stderr, "zonezap: no filesystem could be watched\n");
         return 1;
     }
-    stats.started = time(NULL);
+    void *shared = mmap(NULL, sizeof *stats, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+    if (shared != MAP_FAILED) {
+        memcpy(shared, stats, sizeof *stats);
+        stats = shared;
+    }
+    stats->started = time(NULL);
     write_status();
-    LOG("ZoneZap %s watching %s for", ZZ_VERSION, stats.watching);
+    LOG("ZoneZap %s watching %s for", ZZ_VERSION, stats->watching);
     for (int i = 0; i < opt.streams.count; i++)
         LOG("  *:%s", opt.streams.names[i]);
 
@@ -584,7 +642,7 @@ static int watch_loop(void)
     static char buf[64 * 1024] __attribute__((aligned(8)));
     while (!stop_flag) {
         struct pollfd pfd = {fan, POLLIN, 0};
-        int r = poll(&pfd, 1, npending ? 500 : 5000);
+        int r = poll(&pfd, 1, npending || rescan_at || rescan_pid ? 500 : 5000);
         if (r < 0 && errno != EINTR)
             break;
         if (r > 0) {
@@ -603,16 +661,27 @@ static int watch_loop(void)
             }
         }
         long long t = now_ms();
-        int changed = 0;
         for (int i = npending - 1; i >= 0; i--)
             if (t - pending[i].since >= PENDING_TIMEOUT_MS) {
-                changed |= zap_entry(pending[i].dirfd, pending[i].name);
+                zap_entry(pending[i].dirfd, pending[i].name);
                 pending_drop(i);
             }
-        if (changed)
+        if (rescan_pid && waitpid(rescan_pid, NULL, WNOHANG) != 0) {
+            rescan_pid = 0;
+            status_dirty = 1;
+        }
+        if (rescan_at && !rescan_pid && t >= rescan_at)
+            start_rescan();
+        if (status_dirty) { /* once per batch, not per file */
+            status_dirty = 0;
             write_status();
+        }
     }
-    LOG("stopping (removed %lld files)", stats.removed);
+    if (rescan_pid) {
+        kill(rescan_pid, SIGTERM);
+        waitpid(rescan_pid, NULL, 0);
+    }
+    LOG("stopping (removed %lld files)", stats->removed);
     unlink(STATUS_PATH);
     return 0;
 }
@@ -673,30 +742,78 @@ static int cmd_run(int daemon)
 
 static long long clean_found = 0;
 
-static int clean_visit(const char *path, const struct stat *sb, int type, struct FTW *ftw)
+/* Walks one folder by descriptor. Unlike nftw, a folder that disappears meanwhile or a
+ * path longer than PATH_MAX doesn't end the whole walk, and files aren't stat'ed.
+ * Stays on one filesystem, so /mnt/c and friends are not walked. Closes dfd. */
+static void walk_dir(int dfd, dev_t dev)
 {
-    if (stop_flag)
-        return 1;
-    const char *name = path + ftw->base;
-    if (zz_match_name(name, &opt.streams, NULL) < 0)
-        return 0;
-    char dir[PATH_MAX];
-    size_t dl = (size_t)ftw->base;
-    if (dl == 0) {
-        strcpy(dir, ".");
-    } else {
-        if (dl >= sizeof dir)
-            return 0;
-        memcpy(dir, path, dl);
-        dir[dl] = 0;
+    DIR *d = fdopendir(dfd);
+    if (!d) {
+        close(dfd);
+        return;
     }
-    int dfd = open(dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-    if (dfd < 0)
+    struct dirent *e;
+    while (!stop_flag && (e = readdir(d))) {
+        const char *n = e->d_name;
+        if (n[0] == '.' && (n[1] == 0 || (n[1] == '.' && n[2] == 0)))
+            continue;
+        if (zz_match_name(n, &opt.streams, NULL) >= 0 && zap_entry(dfd, n)) {
+            clean_found++;
+            continue;
+        }
+        if (e->d_type != DT_DIR && e->d_type != DT_UNKNOWN)
+            continue;
+        int fd = openat(dfd, n, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+        if (fd < 0) {
+            if (errno == EMFILE || errno == ENFILE)
+                fprintf(stderr, "zonezap: skipped a folder that is nested too deep: %s\n", n);
+            continue;
+        }
+        struct stat st;
+        if (fstat(fd, &st) == 0 && st.st_dev == dev)
+            walk_dir(fd, dev);
+        else
+            close(fd);
+    }
+    closedir(d);
+}
+
+/* path: a folder, or one stream file. */
+static int walk_path_rc(const char *path)
+{
+    struct rlimit rl; /* one descriptor per level */
+    if (getrlimit(RLIMIT_NOFILE, &rl) == 0 && rl.rlim_cur < rl.rlim_max) {
+        rl.rlim_cur = rl.rlim_max < 8192 ? rl.rlim_max : 8192;
+        setrlimit(RLIMIT_NOFILE, &rl);
+    }
+    struct stat st;
+    if (lstat(path, &st) != 0)
+        return -1;
+    if (S_ISLNK(st.st_mode) && stat(path, &st) != 0)
+        return -1;
+    if (S_ISDIR(st.st_mode)) {
+        int fd = open(path, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+        if (fd < 0)
+            return -1;
+        walk_dir(fd, st.st_dev);
         return 0;
-    clean_found += zap_entry(dfd, name);
-    close(dfd);
+    }
+    const char *slash = strrchr(path, '/');
+    const char *name = slash ? slash + 1 : path;
+    char dir[PATH_MAX] = ".";
+    if (slash && (size_t)(slash - path) + 1 < sizeof dir) {
+        memcpy(dir, path, (size_t)(slash - path) + 1);
+        dir[slash - path + 1] = 0;
+    }
+    int fd = open(dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (fd < 0)
+        return -1;
+    clean_found += zap_entry(fd, name);
+    close(fd);
     return 0;
 }
+
+static void walk_path(const char *path) { walk_path_rc(path); }
 
 static int cmd_clean(int argc, char **argv)
 {
@@ -714,30 +831,58 @@ static int cmd_clean(int argc, char **argv)
         argv = (char **)def;
         argc = 1;
     }
+    int rc = 0;
     for (int i = 0; i < argc; i++) {
-        if (!opt.dry_run)
+        if (!opt.dry_run && argc <= 10)
             fprintf(stderr, "Cleaning %s ...\n", argv[i]);
-        /* FTW_MOUNT: stay on one filesystem, so /mnt/c and friends are not walked */
-        if (nftw(argv[i], clean_visit, 64, FTW_PHYS | FTW_MOUNT) != 0 && errno && errno != ENOENT)
+        if (walk_path_rc(argv[i]) != 0) {
+            /* the watcher may remove one of the files given before we get to it */
+            if (errno == ENOENT && zz_match_name(argv[i] + (strrchr(argv[i], '/') ? strrchr(argv[i], '/') - argv[i] + 1 : 0), &opt.streams, NULL) >= 0)
+                continue;
             fprintf(stderr, "zonezap: %s: %s\n", argv[i], strerror(errno));
+            rc = 1;
+        }
     }
     if (opt.dry_run)
         fprintf(stderr, "%lld file(s) would be removed (dry run)\n", clean_found);
     else
         fprintf(stderr, "%lld file(s) removed\n", clean_found);
-    return 0;
+    return rc;
 }
 
 /* ---------- status / info ---------- */
 
+#define CONF_MAX (256 * 1024)
+
+/* Reads wsl.conf whole: 1 = read, 0 = there is none, -1 = can't be edited safely. */
+static int read_wslconf(char *buf)
+{
+    buf[0] = 0;
+    int n = read_file(WSLCONF_PATH, buf, CONF_MAX);
+    if (n < 0)
+        return errno == ENOENT ? 0 : -1;
+    /* cut off, or not plain text (UTF-16 from a Windows editor) */
+    return n >= CONF_MAX - 1 || strlen(buf) != (size_t)n ? -1 : 1;
+}
+
+/* Takes ZoneZap out of the [boot] command. Returns 1 if it was there. */
+static int leave_wslconf(void)
+{
+    static char in[CONF_MAX], out[CONF_MAX + 4096];
+    if (read_wslconf(in) != 1 || !zz_wslconf_has(in))
+        return 0;
+    return zz_wslconf_remove(in, out, sizeof out) >= 0 &&
+           write_file_atomic(WSLCONF_PATH, out, strlen(out), 0644) == 0;
+}
+
 static int install_mode(char *out, size_t size)
 {
-    char buf[16384];
+    static char buf[CONF_MAX];
     if (access(UNIT_PATH, F_OK) == 0) {
         snprintf(out, size, "systemd service (%s)", UNIT_PATH);
         return 1;
     }
-    if (read_file(WSLCONF_PATH, buf, sizeof buf) > 0 && strstr(buf, "zonezap")) {
+    if (read_wslconf(buf) == 1 && zz_wslconf_has(buf)) {
         snprintf(out, size, "[boot] command in %s", WSLCONF_PATH);
         return 2;
     }
@@ -906,8 +1051,9 @@ static int cmd_install(void)
         return 1;
     }
     for (int i = 0; i < opt.streams.count; i++)
-        if (strchr(opt.streams.names[i], '\'') || strchr(opt.streams.names[i], ';')) {
-            fprintf(stderr, "zonezap: stream names with quotes or ';' can't be installed\n");
+        if (strpbrk(opt.streams.names[i], "'\"\\;%$#")) {
+            /* they mean something else in a systemd unit or in wsl.conf */
+            fprintf(stderr, "zonezap: stream names with quotes, \\, ;, %%, $ or # can't be installed\n");
             return 1;
         }
     stop_running();
@@ -916,11 +1062,11 @@ static int cmd_install(void)
         return 1;
     }
     printf("Copied to %s\n", BIN_PATH);
-    char flags[1024];
+    char flags[ZZ_MAX_STREAMS * (ZZ_MAX_STREAM_NAME + 16) + 64];
     run_flags(flags, sizeof flags);
 
     if (has_systemd()) {
-        char unit[2048];
+        char unit[sizeof flags + 1024];
         int n = snprintf(unit, sizeof unit,
                          "[Unit]\n"
                          "Description=ZoneZap: removes Windows :Zone.Identifier files\n"
@@ -945,33 +1091,42 @@ static int cmd_install(void)
                             "'journalctl -u zonezap'\n");
             return 1;
         }
+        /* from before systemd was turned on: two watchers would fight over the lock */
+        if (leave_wslconf())
+            printf("Moved from the [boot] command in %s to systemd.\n", WSLCONF_PATH);
         printf("Installed as a systemd service (starts with this distro).\n");
     } else {
-        char in[16384], out[20000];
-        int had = read_file(WSLCONF_PATH, in, sizeof in);
-        if (had < 0)
-            in[0] = 0;
-        char cmd[1200];
+        static char in[CONF_MAX], out[CONF_MAX + 4096];
+        int had = read_wslconf(in);
+        if (had < 0) {
+            fprintf(stderr, "zonezap: %s is too large or not plain text, so it was left alone\n", WSLCONF_PATH);
+            return 1;
+        }
+        char cmd[sizeof flags + 64];
         snprintf(cmd, sizeof cmd, "%s run --daemon%s", BIN_PATH, flags);
         if (zz_wslconf_add(in, cmd, out, sizeof out) < 0) {
             fprintf(stderr, "zonezap: %s is too large to edit\n", WSLCONF_PATH);
             return 1;
         }
         if (had > 0 && access(WSLCONF_PATH ".zonezap-bak", F_OK) != 0)
-            write_file_atomic(WSLCONF_PATH ".zonezap-bak", in, (size_t)had, 0644);
+            write_file_atomic(WSLCONF_PATH ".zonezap-bak", in, strlen(in), 0644);
         if (write_file_atomic(WSLCONF_PATH, out, strlen(out), 0644) != 0) {
             fprintf(stderr, "zonezap: could not write %s: %s\n", WSLCONF_PATH, strerror(errno));
             return 1;
         }
+        if (access(UNIT_PATH, F_OK) == 0) { /* from when systemd was on */
+            unlink("/etc/systemd/system/multi-user.target.wants/zonezap.service");
+            unlink(UNIT_PATH);
+        }
         printf("Added to the [boot] command in %s (starts with this distro).\n", WSLCONF_PATH);
-        char *argv[16];
+        char *argv[2 * ZZ_MAX_STREAMS + 8];
         int a = 0;
         argv[a++] = BIN_PATH;
         argv[a++] = "run";
         argv[a++] = "--daemon";
         zz_streams def;
         zz_streams_default(&def);
-        for (int i = def.count; i < opt.streams.count && a < 12; i++) {
+        for (int i = def.count; i < opt.streams.count; i++) {
             argv[a++] = "--stream";
             argv[a++] = opt.streams.names[i];
         }
@@ -1004,12 +1159,8 @@ static int cmd_uninstall(void)
         run_prog(reload, 1);
         printf("Removed the systemd service.\n");
     }
-    char in[16384], out[20000];
-    if (read_file(WSLCONF_PATH, in, sizeof in) > 0 && strstr(in, "zonezap")) {
-        if (zz_wslconf_remove(in, out, sizeof out) >= 0 &&
-            write_file_atomic(WSLCONF_PATH, out, strlen(out), 0644) == 0)
-            printf("Removed ZoneZap from the [boot] command in %s.\n", WSLCONF_PATH);
-    }
+    if (leave_wslconf())
+        printf("Removed ZoneZap from the [boot] command in %s.\n", WSLCONF_PATH);
     stop_running();
     unlink(STATUS_PATH);
     if (unlink(BIN_PATH) == 0)
@@ -1251,7 +1402,9 @@ int main(int argc, char **argv)
     opt.keep_xattr = 1;
     const char *cmd = NULL;
     int daemon = 0;
-    char *rest[256];
+    char **rest = calloc((size_t)argc + 1, sizeof *rest);
+    if (!rest)
+        return 1;
     int nrest = 0;
     for (int i = 1; i < argc; i++) {
         const char *a = argv[i];
@@ -1280,7 +1433,7 @@ int main(int argc, char **argv)
             return 2;
         } else if (!cmd) {
             cmd = a;
-        } else if (nrest < 256) {
+        } else {
             rest[nrest++] = argv[i];
         }
     }
