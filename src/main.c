@@ -64,6 +64,7 @@
 #define WSLCONF_PATH "/etc/wsl.conf"
 #define PENDING_MAX 512
 #define PENDING_TIMEOUT_MS 3000
+#define BATCH_MS 10
 #define RESCAN_DELAY_MS 2000
 #define MAX_FS 32
 
@@ -646,7 +647,8 @@ static int watch_loop(void)
         if (r < 0 && errno != EINTR)
             break;
         if (r > 0) {
-            for (;;) {
+            int reads = 0;
+            for (;; reads++) {
                 ssize_t n = read(fan, buf, sizeof buf);
                 if (n <= 0)
                     break;
@@ -659,6 +661,11 @@ static int watch_loop(void)
                     m = FAN_EVENT_NEXT(m, n);
                 }
             }
+            /* Let a busy disk's next events pile up for a moment. Otherwise every file
+             * written anywhere wakes this process (and slows the writer) on its own.
+             * Not when they already come in by the thousands: the queue holds 16384. */
+            if (!stop_flag && reads <= 4)
+                poll(NULL, 0, BATCH_MS);
         }
         long long t = now_ms();
         for (int i = npending - 1; i >= 0; i--)
